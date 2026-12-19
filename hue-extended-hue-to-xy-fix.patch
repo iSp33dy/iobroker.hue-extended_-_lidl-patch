@@ -1,0 +1,117 @@
+From ad31bf847545f15131aa8143e43b0adbae9b9196 Mon Sep 17 00:00:00 2001
+From: iSp33dy <59115897+iSp33dy@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 20:51:11 +0100
+Subject: [PATCH] fix: correct hue/saturation to XY conversion for non-Philips
+ lights
+
+The hueToXY option passed the bridge-scaled hue (0..65535) and saturation (0..254) to color-convert, which expects degrees (0..360) and percent (0..100). This produced wrong colors whenever a non-Philips light was controlled through hue/saturation. The hex/rgb workaround only worked by accident because it pre-computed HSV in the right ranges.
+
+Also convert saturation-only changes to XY, remember the request hue because the bridge keeps reporting its old HSV hue while in XY/CT mode, and avoid overwriting the requested hue with that stale feedback.
+---
+ hue-extended.js | 56 ++++++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 48 insertions(+), 8 deletions(-)
+
+diff --git a/hue-extended.js b/hue-extended.js
+index 92f2eef..fddcc8e 100644
+--- a/hue-extended.js
++++ b/hue-extended.js
+@@ -484,23 +484,51 @@ function startAdapter(options) {
+ 			
+ 			//
+ 			// convert HUE / CT to XY
+-			if (adapter.config.hueToXY && (commands.hue !== undefined || commands.ct !== undefined)) {
++			// hue has already been converted to the bridge range (0..65535) and saturation is
++			// in bridge units (0..254) at this point. color-convert expects hue in degrees
++			// and saturation in percent, so convert both back before computing XY.
++			// Also convert a saturation-only change, since it changes the color as well.
++			const convertHueToXY = adapter.config.hueToXY && (commands.hue !== undefined || commands.sat !== undefined);
++			const convertCtToXY = commands.ct !== undefined && adapter.config.ctToXY;
++			if (convertHueToXY || convertCtToXY) {
+ 				adapter.log.debug('Converting ' + JSON.stringify(commands) + ' to xy: ' + JSON.stringify(lights) + ' - ' + JSON.stringify(manufacturers) + ' - ' + JSON.stringify(xySupported));
+ 			}
+ 			
+ 			if (
+-				((commands.hue !== undefined && adapter.config.hueToXY) || (commands.ct !== undefined && adapter.config.ctToXY)) &&
++				(convertHueToXY || convertCtToXY) &&
+ 					manufacturers.filter(manufacturer => manufacturer.indexOf('Philips') === -1 && manufacturer.indexOf('Signify') === -1).length > 0 && xySupported.indexOf(null) == -1
+ 			) {
+ 				
+ 				if (!rgb) {
+-					if (commands.ct !== undefined && adapter.config.ctToXY) {
++					if (convertCtToXY) {
+ 						rgb = _ctColor.convertCTtoRGB(Math.max(Math.min(Math.round(1 / commands.ct * 1000000), 6500), 2000));
+ 						delete commands.ct;
+ 					}
+-					else if (commands.hue !== undefined && adapter.config.hueToXY) {
+-						rgb = hsv ? _color.hsv.rgb(hsv) : _color.hsv.rgb([commands.hue, (commands.sat || library.getDeviceState(appliance.path + '.action.saturation')), commands.bri || library.getDeviceState(appliance.path + '.action.brightness')]);
++					else if (convertHueToXY) {
++						let hueValue;
++						if (hsv) {
++							hueValue = Number(hsv[0]);
++							rgb = _color.hsv.rgb(hsv);
++						}
++						else {
++							const hue = commands.hue !== undefined
++								? commands.hue / 65535 * 360
++								: library.getDeviceState(appliance.path + '.action.hue');
++							const saturation = commands.sat !== undefined
++								? commands.sat
++								: library.getDeviceState(appliance.path + '.action.saturation');
++							hueValue = Number(hue);
++							// Chromaticity does not depend on brightness, so use full V (as the hex path does)
++							// and leave brightness to its own state.
++							rgb = _color.hsv.rgb([hue, Math.max(0, Math.min(100, saturation / 254 * 100)), 100]);
++						}
+ 						delete commands.hue;
++						
++						// The bridge does not update its hue value while a light is in XY mode.
++						// Keep the requested hue so a later saturation-only change is converted correctly.
++						if (!isNaN(hueValue)) {
++							library._setValue(appliance.path + '.action.hue', Math.round(hueValue));
++						}
+ 					}
+ 				}
+ 				
+@@ -814,7 +842,7 @@ function addBridgeData(channel, data) {
+ /**
+  *
+  */
+-function readData(key, data, channel) {
++function readData(key, data, channel, colorMode) {
+ 	
+ 	// only proceed if data is given
+ 	if (data === undefined || data === 'undefined') {
+@@ -1076,9 +1104,12 @@ function readData(key, data, channel) {
+ 				});
+ 			}
+ 			
+-			// read nested data
++			// The bridge keeps reporting its old hue value while a light is in XY mode.
++			// Keep the color mode while recursing so that stale value cannot overwrite the
++			// hue that was requested via HomeKit.
++			const nextColorMode = data.colormode !== undefined ? data.colormode : colorMode;
+ 			for (let nestedKey in data) {
+-				readData(key + pathKey + '.' + nestedKey, data[nestedKey], channel);
++				readData(key + pathKey + '.' + nestedKey, data[nestedKey], channel, nextColorMode);
+ 			}
+ 			
+ 			// create channel
+@@ -1103,6 +1134,15 @@ function readData(key, data, channel) {
+ 		
+ 		// remap state to action
+ 		let action = key.substr(key.lastIndexOf('.')+1);
++		
++		// While a light is in XY or CT mode the bridge keeps reporting its previous hue value.
++		// Do not overwrite the hue state (holding the requested/HomeKit hue) with that stale value.
++		if ((colorMode === 'xy' || colorMode === 'ct') && action === 'hue' && key.indexOf('state.') > -1) {
++			const previousHue = library.getDeviceState(key.replace('.state.', '.action.'));
++			if (previousHue !== null) {
++				data = previousHue;
++			}
++		}
+ 		if (_SUBSCRIPTIONS.indexOf(action) > -1 && (key.indexOf('state.' + action) > -1 || key.indexOf('config.' + action) > -1)) { // removed in v2.0.2: channel !== 'sensors' && 
+ 			
+ 			key = key.replace('.state.', '.action.').replace('.config.', '.action.');
+-- 
+2.39.5 (Apple Git-154)
+
